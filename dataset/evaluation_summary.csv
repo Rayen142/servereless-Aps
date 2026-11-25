@@ -1,34 +1,33 @@
 ﻿section,metric,value,unit,notes
 dataset,mode,simulate-local,,
-dataset,total_cases,25,sampel,
-dataset,positive_cases,20,sampel,test_positive/
-dataset,negative_cases,5,sampel,test_negative/
+dataset,total_cases,200,sampel,
+dataset,positive_cases,100,sampel,test_positive/
+dataset,negative_cases,100,sampel,test_negative/
 dataset,threshold,80.0,%,MATCH_THRESHOLD
-confusion_matrix,TP,20,sampel,
-confusion_matrix,TN,5,sampel,
+confusion_matrix,TP,97,sampel,
+confusion_matrix,TN,100,sampel,
 confusion_matrix,FP,0,sampel,
-confusion_matrix,FN,0,sampel,
-metrics,accuracy,100.0,%,(TP+TN)/N
+confusion_matrix,FN,3,sampel,
+metrics,accuracy,98.5,%,(TP+TN)/N
 metrics,precision,100.0,%,TP/(TP+FP)
-metrics,recall,100.0,%,TP/(TP+FN)
-metrics,f1_score,100.0,%,2PR/(P+R)
+metrics,recall,97.0,%,TP/(TP+FN)
+metrics,f1_score,98.48,%,2PR/(P+R)
 metrics,far,0.0,%,FP/(FP+TN)
-metrics,frr,0.0,%,FN/(FN+TP)
-metrics,eer_threshold,75,%,|FAR-FRR| minimum
-latency,totalAvgMs,38.26,ms,
-latency,totalP50Ms,34.85,ms,
-latency,totalP95Ms,37.23,ms,
+metrics,frr,3.0,%,FN/(FN+TP)
+metrics,eer_threshold,78,%,|FAR-FRR| minimum
+latency,totalAvgMs,173.71,ms,
+latency,totalP50Ms,35.62,ms,
+latency,totalP95Ms,57.74,ms,
 latency,networkAvgMs,,ms,
 latency,networkMeasured,False,,
-latency,cloudAvgMs,38.26,ms,
-latency,rekognitionAvgMs,28.93,ms,
-latency,coldStartMs,141.11,ms,
-latency,warmAvgMs,33.98,ms,
-latency,coldInitMs,104.09,ms,
+latency,cloudAvgMs,173.71,ms,
+latency,rekognitionAvgMs,34.4,ms,
+latency,coldStartMs,26702.41,ms,
+latency,warmAvgMs,40.4,ms,
+latency,coldInitMs,26666.66,ms,
 latency,coldSamples,1,sampel,
-latency,warmSamples,24,sampel,
+latency,warmSamples,199,sampel,
 latency,startDetection,local_import_timing,,
-payload,avg_payload,50.9,KB,JSON base64
+payload,avg_payload,44.74,KB,JSON base64
 notes,catatan,,,Mode simulasi lokal: Rekognition & DynamoDB di-mock; latensi cloud bukan latensi AWS sebenarnya.
 notes,catatan,,,Network & payload transit tidak diukur pada mode lokal (tidak ada jaringan).
-notes,catatan,,,Hanya 5 sampel negatif: resolusi FAR = 20.0% per sampel.

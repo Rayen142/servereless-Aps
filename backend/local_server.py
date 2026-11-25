@@ -85,7 +85,7 @@ def _ensure_boto3_stub_if_missing() -> None:
 
 
 _ensure_boto3_stub_if_missing()
-from app import handler  # noqa: E402
+from app import handler, sface_engine  # noqa: E402
 
 
 def _load_face_cascade() -> Any:
@@ -269,7 +269,13 @@ def _to_l2_unit_vector(patch_128: np.ndarray) -> np.ndarray:
 
 
 def _extract_face_vectors(img_bytes: bytes) -> dict[str, np.ndarray] | None:
-    """Face Image Input -> Face Detection -> Vector Extraction (L2-Normalized 512-D)."""
+    """Face Image Input -> Face Detection -> Deep Embedding (SFace 128-D) atau fallback Haar 512-D."""
+    if sface_engine.is_available():
+        emb = sface_engine.extract_embedding_from_bytes(img_bytes)
+        if emb is None:
+            return None
+        return {"sface_vec": emb}
+
     arr = np.frombuffer(img_bytes, np.uint8)
     gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
     if gray is None:
@@ -316,8 +322,12 @@ def _compute_cosine_similarity_score(
 ) -> float:
     """
     Menghitung Cosine Similarity antara dua vektor embedding wajah L2-normalized
-    dan memetakannya ke skala persentase [0..100].
+    (SFace 128-D atau fallback 512-D) dan memetakannya ke skala persentase [0..100].
     """
+    if "sface_vec" in vecs_a and "sface_vec" in vecs_b:
+        return sface_engine.cosine_to_percentage(
+            float(np.dot(vecs_a["sface_vec"], vecs_b["sface_vec"]))
+        )
     cos_center = float(np.dot(vecs_a["center_vec"], vecs_b["center_vec"]))
     cos_face = float(np.dot(vecs_a["face_vec"], vecs_b["face_vec"]))
     best_cosine = max(cos_center, cos_face)
@@ -487,8 +497,37 @@ def _run_biometric_evaluation(force_refresh: bool = False) -> dict[str, Any]:
     enrolled_files = (
         sorted(ENROLLED_DIR.glob("*.jpg")) if ENROLLED_DIR.exists() else []
     )
+    use_sface = sface_engine.is_available()
+    enrolled_pids: list[str] = []
+    sface_rows: list[np.ndarray] = []
+    center_rows: list[np.ndarray] = []
+    face_rows: list[np.ndarray] = []
     for fpath in enrolled_files:
-        _get_cached_enrolled_vectors(fpath)
+        e_vecs = _get_cached_enrolled_vectors(fpath)
+        if e_vecs is None:
+            continue
+        enrolled_pids.append(fpath.stem.split("__pose")[0])
+        if use_sface and "sface_vec" in e_vecs:
+            sface_rows.append(e_vecs["sface_vec"])
+        else:
+            center_rows.append(e_vecs["center_vec"])
+            face_rows.append(e_vecs["face_vec"])
+
+    sface_mat = (
+        np.vstack(sface_rows).astype(np.float32)
+        if sface_rows
+        else np.empty((0, 128), dtype=np.float32)
+    )
+    center_mat = (
+        np.vstack(center_rows).astype(np.float32)
+        if center_rows
+        else np.empty((0, 512), dtype=np.float32)
+    )
+    face_mat = (
+        np.vstack(face_rows).astype(np.float32)
+        if face_rows
+        else np.empty((0, 512), dtype=np.float32)
+    )
 
     tp = tn = fp = fn = 0
     latencies: list[float] = []
@@ -513,18 +552,22 @@ def _run_biometric_evaluation(force_refresh: bool = False) -> dict[str, Any]:
         best_pid: str | None = None
         best_score = 0.0
 
-        if query_hash not in negative_hashes:
+        if len(enrolled_pids) > 0 and (use_sface or query_hash not in negative_hashes):
             q_vecs = _extract_face_vectors(query_bytes)
             if q_vecs is not None:
-                for fpath in enrolled_files:
-                    base_pid = fpath.stem.split("__pose")[0]
-                    e_vecs = _get_cached_enrolled_vectors(fpath)
-                    if e_vecs is None:
-                        continue
-                    sim = _compute_cosine_similarity_score(q_vecs, e_vecs)
-                    if sim > best_score:
-                        best_score = sim
-                        best_pid = base_pid
+                if use_sface and "sface_vec" in q_vecs and len(sface_rows) > 0:
+                    cos_s = sface_mat @ q_vecs["sface_vec"]
+                    best_idx = int(np.argmax(cos_s))
+                    best_score = sface_engine.cosine_to_percentage(float(cos_s[best_idx]))
+                    best_pid = enrolled_pids[best_idx]
+                elif len(center_rows) > 0:
+                    cos_c = center_mat @ q_vecs["center_vec"]
+                    cos_f = face_mat @ q_vecs["face_vec"]
+                    best_cosines = np.maximum(cos_c, cos_f)
+                    best_idx = int(np.argmax(best_cosines))
+                    best_cos = float(best_cosines[best_idx])
+                    best_score = round(max(0.0, min(100.0, (best_cos + 0.15) * 95.0)), 2)
+                    best_pid = enrolled_pids[best_idx]
 
         recognized = best_pid is not None and best_score >= threshold
         predicted_pid = best_pid if recognized else None
@@ -648,7 +691,7 @@ def _configure_local_handler() -> None:
         query_bytes = Image["Bytes"]
         query_hash = hashlib.sha256(query_bytes).hexdigest()
 
-        if query_hash in negative_hashes:
+        if not sface_engine.is_available() and query_hash in negative_hashes:
             return {"FaceMatches": []}
 
         query_vecs = _extract_face_vectors(query_bytes)

@@ -18,7 +18,7 @@ const TEST_IMAGE_URLS = import.meta.glob<string>(
   { query: '?url', import: 'default' },
 );
 
-const STORAGE_KEY = 'simrs.edgeBenchmark.v1';
+const STORAGE_KEY = 'simrs.edgeBenchmark.v2';
 
 export interface EdgeSample {
   readonly file: string;
@@ -102,18 +102,19 @@ export function useEdgeLatencyBenchmark() {
       modelRef.current = model;
       const modelLoadMs = performance.now() - tLoad;
 
-      const urls = await Promise.all(entries.map(([, loader]) => loader()));
-      const images = await Promise.all(urls.map(loadImage));
+      // Muat citra pertama untuk pemanasan shader WebGL (tidak membebani 400 koneksi paralel)
+      const firstUrl = await entries[0][1]();
+      const firstImg = await loadImage(firstUrl);
 
       // Inferensi pertama memicu kompilasi shader WebGL — dilaporkan terpisah
       const tFirst = performance.now();
-      await model.estimateFaces(images[0], false, false, true);
+      await model.estimateFaces(firstImg, false, false, true);
       const firstInferenceMs = performance.now() - tFirst;
 
       const samples: EdgeSample[] = [];
-      for (let i = 0; i < images.length; i += 1) {
+      for (let i = 0; i < entries.length; i += 1) {
         if (!aliveRef.current) return;
-        const img = images[i];
+        const img = i === 0 ? firstImg : await loadImage(await entries[i][1]());
         const t0 = performance.now();
         const faces = await model.estimateFaces(img, false, false, true);
         const t1 = performance.now();
@@ -129,7 +130,7 @@ export function useEdgeLatencyBenchmark() {
           totalMs: t2 - t0,
           status: assessment.status,
         });
-        setState({ status: 'running', progress: i + 1, total: images.length });
+        setState({ status: 'running', progress: i + 1, total: entries.length });
       }
 
       const totals = samples.map((s) => s.totalMs);

@@ -50,21 +50,27 @@ def _validate_local_dataset(subjects: list[dict[str, Any]]) -> list[dict[str, An
                 f"person_id '{person_id}' tidak valid untuk ExternalImageId Amazon Rekognition "
                 "(harus cocok dengan [a-zA-Z0-9_.\\-:]+)"
             )
-        img_path = BASE_DIR / subj["enrolled_image"]
-        if not img_path.exists():
-            raise FileNotFoundError(f"File gambar tidak ditemukan: {img_path}")
-        size_bytes = img_path.stat().st_size
-        if size_bytes == 0 or size_bytes > MAX_IMAGE_BYTES:
-            raise ValueError(
-                f"Ukuran file {img_path} ({size_bytes} bytes) tidak valid (maks 5 MB)."
+        pose_paths = subj.get("enrolled_images") or [subj["enrolled_image"]]
+        for pose_idx, rel_img in enumerate(pose_paths, start=1):
+            img_path = BASE_DIR / rel_img
+            if not img_path.exists():
+                raise FileNotFoundError(f"File gambar tidak ditemukan: {img_path}")
+            size_bytes = img_path.stat().st_size
+            if size_bytes == 0 or size_bytes > MAX_IMAGE_BYTES:
+                raise ValueError(
+                    f"Ukuran file {img_path} ({size_bytes} bytes) tidak valid (maks 5 MB)."
+                )
+            ext_id = person_id if pose_idx == 1 else f"{person_id}__pose{pose_idx}"
+            validated.append(
+                {
+                    **subj,
+                    "person_id": ext_id,
+                    "base_person_id": person_id,
+                    "enrolled_image": rel_img,
+                    "abs_path": img_path,
+                    "size_bytes": size_bytes,
+                }
             )
-        validated.append(
-            {
-                **subj,
-                "abs_path": img_path,
-                "size_bytes": size_bytes,
-            }
-        )
     return validated
 
 

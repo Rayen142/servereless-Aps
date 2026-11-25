@@ -91,25 +91,29 @@ def _encode_data_url(image_path: Path) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
+def _extract_normalized_roi_vector(img_bytes: bytes) -> np.ndarray | None:
+    """Mengekstrak vektor ROI 128x128 zero-mean unit-norm (identik dengan TM_CCOEFF_NORMED)."""
+    arr = np.frombuffer(img_bytes, np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    cy, cx = h // 2, w // 2
+    r = min(120, cy, cx)
+    roi = cv2.resize(img[cy - r : cy + r, cx - r : cx + r], (128, 128))
+    roi = cv2.equalizeHist(roi).astype(np.float32).ravel()
+    roi -= float(np.mean(roi))
+    norm = float(np.linalg.norm(roi))
+    return (roi / norm) if norm > 1e-6 else roi
+
+
 def _compute_face_similarity(img_a_bytes: bytes, img_b_bytes: bytes) -> float:
     """Menghitung skor kemiripan (0-100) berbasis template & histogram ROI wajah tengah."""
-    arr_a = np.frombuffer(img_a_bytes, np.uint8)
-    arr_b = np.frombuffer(img_b_bytes, np.uint8)
-    img_a = cv2.imdecode(arr_a, cv2.IMREAD_GRAYSCALE)
-    img_b = cv2.imdecode(arr_b, cv2.IMREAD_GRAYSCALE)
-    if img_a is None or img_b is None:
+    va = _extract_normalized_roi_vector(img_a_bytes)
+    vb = _extract_normalized_roi_vector(img_b_bytes)
+    if va is None or vb is None:
         return 0.0
-
-    # Ambil area wajah di tengah (240x240)
-    h, w = img_a.shape[:2]
-    cy, cx = h // 2, w // 2
-    roi_a = cv2.resize(img_a[cy - 120 : cy + 120, cx - 120 : cx + 120], (128, 128))
-    roi_b = cv2.resize(img_b[cy - 120 : cy + 120, cx - 120 : cx + 120], (128, 128))
-
-    roi_a = cv2.equalizeHist(roi_a)
-    roi_b = cv2.equalizeHist(roi_b)
-
-    corr = float(cv2.matchTemplate(roi_a, roi_b, cv2.TM_CCOEFF_NORMED)[0][0])
+    corr = float(np.dot(va, vb))
     score = max(0.0, min(100.0, (corr + 0.15) * 95.0))
     return round(score, 2)
 
@@ -159,16 +163,34 @@ class LocalSimulator:
             sys.modules["botocore"] = botocore_stub
             sys.modules["botocore.exceptions"] = exceptions_stub
 
-        from app import handler
+        from app import handler, sface_engine
 
         os.environ["ATTENDANCE_TABLE_NAME"] = "AttendanceTable-LocalTest"
         os.environ["REKOGNITION_COLLECTION_ID"] = "attendance-faces"
         os.environ.setdefault("MATCH_THRESHOLD", "80")
 
-        enrolled_bytes_map: dict[str, bytes] = {}
+        use_sface = sface_engine.is_available()
+        enrolled_ids: list[str] = []
+        enrolled_vecs: list[np.ndarray] = []
         for subj in enrolled_subjects:
-            img_path = BASE_DIR / subj["enrolled_image"]
-            enrolled_bytes_map[subj["person_id"]] = img_path.read_bytes()
+            pose_paths = subj.get("enrolled_images") or [subj["enrolled_image"]]
+            for rel_img in pose_paths:
+                img_path = BASE_DIR / rel_img
+                if not img_path.exists():
+                    continue
+                if use_sface:
+                    vec = sface_engine.get_cached_file_embedding(img_path)
+                else:
+                    vec = _extract_normalized_roi_vector(img_path.read_bytes())
+                if vec is not None:
+                    enrolled_ids.append(subj["person_id"])
+                    enrolled_vecs.append(vec)
+        dim = 128 if use_sface else (128 * 128)
+        enrolled_matrix = (
+            np.vstack(enrolled_vecs).astype(np.float32)
+            if enrolled_vecs
+            else np.empty((0, dim), dtype=np.float32)
+        )
 
         simulator = self
 
@@ -182,11 +204,19 @@ class LocalSimulator:
             query_bytes = Image["Bytes"]
             best_person_id = None
             best_score = 0.0
-            for person_id, ref_bytes in enrolled_bytes_map.items():
-                sim = _compute_face_similarity(query_bytes, ref_bytes)
-                if sim > best_score:
-                    best_score = sim
-                    best_person_id = person_id
+            if use_sface:
+                q_vec = sface_engine.extract_embedding_from_bytes(query_bytes)
+            else:
+                q_vec = _extract_normalized_roi_vector(query_bytes)
+            if q_vec is not None and len(enrolled_ids) > 0:
+                corrs = enrolled_matrix @ q_vec
+                best_idx = int(np.argmax(corrs))
+                best_corr = float(corrs[best_idx])
+                if use_sface:
+                    best_score = sface_engine.cosine_to_percentage(best_corr)
+                else:
+                    best_score = round(max(0.0, min(100.0, (best_corr + 0.15) * 95.0)), 2)
+                best_person_id = enrolled_ids[best_idx]
 
             simulator.last_search = {
                 "best_match_id": best_person_id,
