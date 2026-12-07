@@ -97,6 +97,24 @@ POLIKLINIK_CONFIG: dict[str, dict[str, str]] = {
     },
 }
 
+PATIENT_DIRECTORY_PATH = Path(__file__).resolve().parent / "patient_directory.json"
+
+
+def _load_static_patient_directory() -> dict[str, dict[str, Any]]:
+    if not PATIENT_DIRECTORY_PATH.exists():
+        return {}
+    try:
+        raw = json.loads(PATIENT_DIRECTORY_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k).strip().upper(): v for k, v in raw.items() if isinstance(v, dict)}
+    except Exception as err:
+        logger.warning("Gagal memuat patient_directory.json: %s", err)
+    return {}
+
+
+_STATIC_PATIENT_DIRECTORY: dict[str, dict[str, Any]] = _load_static_patient_directory()
+_RUNTIME_PATIENT_PROFILES: dict[str, dict[str, Any]] = {}
+
 # Daftar subjek referensi ringan untuk bypass manual No. RM (termasuk RM-2026-501B) di lingkungan Serverless murni
 FALLBACK_RM_DIRECTORY: dict[str, dict[str, Any]] = {
     "RM-2026-501B": {
@@ -106,6 +124,16 @@ FALLBACK_RM_DIRECTORY: dict[str, dict[str, Any]] = {
         "fullName": "Candra Hidayattuloh",
         "gender": "Laki-laki",
         "age": 19,
+        "poliklinik": "Poli Umum",
+        "dokter": "dr. Sinta Maharani",
+    },
+    "RM-2026-F2C2": {
+        "personId": "RM-2026-F2C2",
+        "noRm": "RM-2026-F2C2",
+        "nik": "1231111602980007",
+        "fullName": "Syamanza Aprino",
+        "gender": "Laki-laki",
+        "age": 21,
         "poliklinik": "Poli Umum",
         "dokter": "dr. Sinta Maharani",
     },
@@ -801,17 +829,181 @@ def _generate_queue_ticket_unlocked(
     return ticket
 
 
+def _save_patient_profile(patient_data: dict[str, Any]) -> None:
+    person_id = str(patient_data.get("personId") or "").strip()
+    no_rm = str(patient_data.get("noRm") or person_id).strip()
+    full_name = str(patient_data.get("fullName") or "").strip()
+    if not person_id or not full_name:
+        return
+
+    profile = {
+        "personId": person_id,
+        "noRm": no_rm,
+        "nik": str(patient_data.get("nik") or "3273010000000001"),
+        "fullName": full_name,
+        "gender": str(patient_data.get("gender") or "Laki-laki"),
+        "age": int(patient_data.get("age") or 30),
+        "poliklinik": str(patient_data.get("poliklinik") or "Poli Umum"),
+        "dokter": str(patient_data.get("dokter") or "dr. Sinta Maharani"),
+    }
+
+    keys = {person_id.upper(), no_rm.upper()}
+    for key in keys:
+        if not key:
+            continue
+        _RUNTIME_PATIENT_PROFILES[key] = profile
+        try:
+            _get_attendance_table().put_item(
+                Item={
+                    "attendanceId": f"PATIENT_PROFILE#{key}",
+                    "Timestamp": datetime.now(timezone.utc).isoformat(),
+                    "Status": "PATIENT_PROFILE",
+                    "PersonId": profile["personId"],
+                    "NoRM": profile["noRm"],
+                    "Nik": profile["nik"],
+                    "FullName": profile["fullName"],
+                    "Gender": profile["gender"],
+                    "Age": profile["age"],
+                    "Poliklinik": profile["poliklinik"],
+                    "Dokter": profile["dokter"],
+                }
+            )
+        except Exception as err:
+            logger.debug("Skip DynamoDB patient profile save untuk %s: %s", key, err)
+
+
+def _resolve_patient_profile(*identifiers: str | None) -> dict[str, Any] | None:
+    keys: list[str] = []
+    for raw in identifiers:
+        if not raw:
+            continue
+        cleaned = str(raw).split("__pose")[0].strip().upper()
+        if cleaned and cleaned not in keys:
+            keys.append(cleaned)
+
+    for key in keys:
+        if key in _RUNTIME_PATIENT_PROFILES:
+            return _RUNTIME_PATIENT_PROFILES[key]
+
+    for key in keys:
+        try:
+            resp = _get_attendance_table().get_item(
+                Key={"attendanceId": f"PATIENT_PROFILE#{key}"}
+            )
+            if isinstance(resp, dict) and isinstance(resp.get("Item"), dict):
+                item = resp["Item"]
+                full_name = str(item.get("FullName") or "").strip()
+                if full_name:
+                    profile = {
+                        "personId": str(item.get("PersonId") or key),
+                        "noRm": str(item.get("NoRM") or key),
+                        "nik": str(item.get("Nik") or "3273010000000001"),
+                        "fullName": full_name,
+                        "gender": str(item.get("Gender") or "Laki-laki"),
+                        "age": int(item.get("Age") or 30),
+                        "poliklinik": str(item.get("Poliklinik") or "Poli Umum"),
+                        "dokter": str(item.get("Dokter") or "dr. Sinta Maharani"),
+                    }
+                    _RUNTIME_PATIENT_PROFILES[key] = profile
+                    return profile
+        except Exception:
+            pass
+
+    for key in keys:
+        try:
+            from app import database
+            db_match = database.search_patient_query(key)
+            if db_match and db_match.get("full_name"):
+                return {
+                    "personId": db_match["person_id"],
+                    "noRm": db_match["no_rm"],
+                    "nik": db_match.get("nik", "3273010000000001"),
+                    "fullName": db_match["full_name"],
+                    "gender": db_match.get("gender_label", "Laki-laki"),
+                    "age": int(db_match.get("age", 30)),
+                    "poliklinik": db_match.get("poliklinik", "Poli Umum"),
+                    "dokter": db_match.get("dokter", "dr. Sinta Maharani"),
+                }
+        except Exception:
+            pass
+
+    for key in keys:
+        if key in _STATIC_PATIENT_DIRECTORY:
+            return _STATIC_PATIENT_DIRECTORY[key]
+        if key in FALLBACK_RM_DIRECTORY:
+            return FALLBACK_RM_DIRECTORY[key]
+
+    return None
+
+
+def _is_placeholder_name(name: str | None, *ids: str | None) -> bool:
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return True
+    upper = cleaned.upper()
+    for ident in ids:
+        if ident and upper == str(ident).split("__pose")[0].strip().upper():
+            return True
+    return upper.startswith(("RM-", "MHS-"))
+
+
+def _encode_external_image_id(person_id: str, full_name: str, pose_idx: int = 1) -> str:
+    slug = "".join(
+        ch if ch.isascii() and ch.isalnum() else "_" for ch in full_name.strip()
+    )
+    while "__" in slug:
+        slug = slug.replace("__", "_")
+    slug = slug.strip("_")[:80]
+    ext_id = f"{person_id}__name__{slug}" if slug else person_id
+    if pose_idx > 1:
+        ext_id = f"{ext_id}__pose{pose_idx}"
+    return ext_id
+
+
+def _split_external_image_id(external_id: str) -> tuple[str, str | None]:
+    without_pose = str(external_id).split("__pose")[0]
+    if "__name__" in without_pose:
+        base_id, raw_slug = without_pose.split("__name__", 1)
+        decoded_name = raw_slug.replace("_", " ").strip()
+        return base_id.strip(), (decoded_name or None)
+    return without_pose.strip(), None
+
+
 def _extract_identity_metadata(face_match: dict[str, Any]) -> dict[str, Any]:
     face = face_match.get("Face", {})
     matched_face_id = face.get("ExternalImageId") or face.get("FaceId")
     if not matched_face_id:
         raise RuntimeError("Matched face has no identity")
-    base_face_id = str(matched_face_id).split("__pose")[0]
-    person_id = str(face.get("CanonicalPersonId") or base_face_id)
+    base_face_id, embedded_name = _split_external_image_id(str(matched_face_id))
+    raw_person_id, _ = _split_external_image_id(
+        str(face.get("CanonicalPersonId") or base_face_id)
+    )
+    raw_no_rm = face.get("NoRm") or face.get("Nim")
 
+    profile = None
+    if _is_placeholder_name(face.get("FullName"), matched_face_id, base_face_id, raw_person_id, raw_no_rm):
+        profile = _resolve_patient_profile(raw_person_id, base_face_id, raw_no_rm)
+
+    person_id = str((profile or {}).get("personId") or raw_person_id)
     similarity = float(face_match.get("Similarity", 0))
-    no_rm = face.get("NoRm") or face.get("Nim") or person_id
-    poliklinik = face.get("Poliklinik") or "Poli Penyakit Dalam"
+    no_rm = (
+        raw_no_rm
+        if raw_no_rm and str(raw_no_rm).upper() != base_face_id.upper()
+        else (profile or {}).get("noRm") or raw_no_rm or person_id
+    )
+    full_name = (
+        face.get("FullName")
+        if not _is_placeholder_name(face.get("FullName"), matched_face_id, base_face_id, person_id, no_rm)
+        else (profile or {}).get("fullName")
+        or embedded_name
+        or face.get("FullName")
+        or person_id
+    )
+    poliklinik = (
+        face.get("Poliklinik")
+        or (profile or {}).get("poliklinik")
+        or "Poli Penyakit Dalam"
+    )
     poli_info = POLIKLINIK_CONFIG.get(poliklinik, {})
 
     return {
@@ -821,13 +1013,14 @@ def _extract_identity_metadata(face_match: dict[str, Any]) -> dict[str, Any]:
         "noRm": no_rm,
         "rmNumber": no_rm,
         "nim": no_rm,
-        "nik": face.get("Nik") or "3273010000000001",
-        "fullName": face.get("FullName") or person_id,
-        "gender": face.get("Gender") or "Laki-laki",
-        "age": int(face.get("Age") or 30),
+        "nik": face.get("Nik") or (profile or {}).get("nik") or "3273010000000001",
+        "fullName": full_name,
+        "gender": face.get("Gender") or (profile or {}).get("gender") or "Laki-laki",
+        "age": int(face.get("Age") or (profile or {}).get("age") or 30),
         "poliklinik": poliklinik,
         "defaultPoli": poliklinik,
         "dokter": face.get("Dokter")
+        or (profile or {}).get("dokter")
         or poli_info.get("dokter", "dr. Hendra Wijaya, Sp.PD"),
         "similarity": similarity,
     }
@@ -893,27 +1086,8 @@ def _handle_manual_rm_bypass(
             "message": "Nomor Rekam Medis (No. RM) wajib diisi.",
         }
 
-    # Cek di SQLite lokal jika tersedia, atau gunakan FALLBACK_RM_DIRECTORY
-    matched_profile: dict[str, Any] | None = None
-    try:
-        from app import database
-        db_match = database.search_patient_query(query)
-        if db_match:
-            matched_profile = {
-                "personId": db_match["person_id"],
-                "noRm": db_match["no_rm"],
-                "nik": db_match.get("nik", "3273010000000001"),
-                "fullName": db_match["full_name"],
-                "gender": db_match.get("gender_label", "Laki-laki"),
-                "age": int(db_match.get("age", 30)),
-                "poliklinik": db_match.get("poliklinik", "Poli Umum"),
-                "dokter": db_match.get("dokter", "dr. Sinta Maharani"),
-            }
-    except Exception:
-        matched_profile = None
-
-    if matched_profile is None:
-        matched_profile = FALLBACK_RM_DIRECTORY.get(query)
+    # Cek di profil runtime/DynamoDB, SQLite lokal, atau direktori subjek resmi
+    matched_profile = _resolve_patient_profile(query)
 
     # Khusus RM-2026-501B atau format RM-2026-* yang diinput saat demo/load test:
     if matched_profile is None and query.startswith(("RM-2026-", "MHS-2026-")):
@@ -996,19 +1170,45 @@ def _enroll_face(payload: dict[str, Any], collection_id: str) -> dict[str, Any]:
     )
     existing_matches = existing_search.get("FaceMatches", [])
     if existing_matches:
-        matched_face = existing_matches[0].get("Face", {})
-        existing_name = (
-            matched_face.get("FullName")
-            or matched_face.get("ExternalImageId")
-            or "Pasien"
-        )
-        existing_rm = (
-            matched_face.get("NoRm")
-            or matched_face.get("ExternalImageId")
-            or "-"
-        )
+        existing_identity = _extract_identity_metadata(existing_matches[0])
+        existing_person_id = str(existing_identity.get("personId") or "").strip()
+        existing_name = str(existing_identity.get("fullName") or "").strip()
+        existing_rm = str(existing_identity.get("noRm") or existing_person_id or "-").strip()
+
+        # Jika wajah sudah ada di Rekognition namun belum memiliki profil nama asli
+        # (misalnya terdaftar sebelum fitur profil DynamoDB aktif), perbarui profilnya.
+        if existing_person_id and _is_placeholder_name(
+            existing_name, existing_person_id, existing_rm
+        ):
+            poliklinik = str(payload.get("poliklinik") or "Poli Umum").strip()
+            poli_info = POLIKLINIK_CONFIG.get(poliklinik, POLIKLINIK_CONFIG["Poli Umum"])
+            matched_face = existing_matches[0].get("Face", {})
+            recovered_data = {
+                "personId": existing_person_id,
+                "noRm": existing_rm if existing_rm != "-" else existing_person_id,
+                "nim": existing_rm if existing_rm != "-" else existing_person_id,
+                "nik": str(payload.get("nik") or "3273010000000000").strip(),
+                "fullName": full_name,
+                "gender": normalized_gender,
+                "age": int(payload.get("age") or 30),
+                "poliklinik": poliklinik,
+                "dokter": poli_info["dokter"],
+                "faceId": matched_face.get("FaceId"),
+                "confidence": float(matched_face.get("Confidence", 100.0)),
+                "similarity": float(existing_matches[0].get("Similarity", 100.0)),
+                "enrolledPosesCount": 1,
+            }
+            _save_patient_profile(recovered_data)
+            queue_ticket = _generate_queue_ticket(
+                recovered_data, requested_poli=poliklinik, image_hash=image_hash
+            )
+            return {
+                **recovered_data,
+                "queueTicket": queue_ticket,
+            }
+
         raise ValueError(
-            f"Vektor biometrik wajah sudah terdaftar atas nama {existing_name} ({existing_rm}). "
+            f"Vektor biometrik wajah sudah terdaftar atas nama {existing_name or 'Pasien'} ({existing_rm}). "
             f"Silakan gunakan fitur Pindai Wajah."
         )
 
@@ -1024,7 +1224,7 @@ def _enroll_face(payload: dict[str, Any], collection_id: str) -> dict[str, Any]:
     response = _get_rekognition_client().index_faces(
         CollectionId=collection_id,
         Image={"Bytes": image_bytes},
-        ExternalImageId=person_id,
+        ExternalImageId=_encode_external_image_id(person_id, full_name, pose_idx=1),
         DetectionAttributes=["DEFAULT"],
         MaxFaces=1,
         QualityFilter="AUTO",
@@ -1043,7 +1243,9 @@ def _enroll_face(payload: dict[str, Any], collection_id: str) -> dict[str, Any]:
                     _get_rekognition_client().index_faces(
                         CollectionId=collection_id,
                         Image={"Bytes": extra_bytes},
-                        ExternalImageId=f"{person_id}__pose{idx}",
+                        ExternalImageId=_encode_external_image_id(
+                            person_id, full_name, pose_idx=idx
+                        ),
                         DetectionAttributes=["DEFAULT"],
                         MaxFaces=1,
                         QualityFilter="AUTO",
@@ -1071,6 +1273,7 @@ def _enroll_face(payload: dict[str, Any], collection_id: str) -> dict[str, Any]:
         "similarity": float(face_info.get("Confidence", 100.0)),
         "enrolledPosesCount": poses_count,
     }
+    _save_patient_profile(patient_data)
     queue_ticket = _generate_queue_ticket(
         patient_data, requested_poli=poliklinik, image_hash=image_hash
     )

@@ -1,3 +1,5 @@
+import patientDirectoryData from './patientDirectory.json';
+
 export const POLIKLINIK_LIST = [
   'Poli Umum',
   'Poli Penyakit Dalam',
@@ -27,6 +29,131 @@ export const QUEUE_API_ACTION: Readonly<Record<QueueControlAction, QueueApiActio
  * agar pengujian dapat berpindah mulus antara Local IaaS (`http://localhost:8000`)
  * dan AWS API Gateway Serverless (`https://<id>.execute-api.<region>.amazonaws.com/v1/attendance/verify`).
  */
+export interface PatientDirectoryEntry {
+  readonly personId: string;
+  readonly noRm: string;
+  readonly nik: string;
+  readonly fullName: string;
+  readonly gender: string;
+  readonly age: number;
+  readonly poliklinik: string;
+  readonly dokter: string;
+}
+
+const STATIC_PATIENT_DIRECTORY = patientDirectoryData as Readonly<
+  Record<string, PatientDirectoryEntry>
+>;
+const ENROLLED_CACHE_STORAGE_KEY = 'simrs_enrolled_profiles_v1';
+
+function readEnrolledProfileCache(): Record<string, PatientDirectoryEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(ENROLLED_CACHE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return typeof parsed === 'object' && parsed !== null
+      ? (parsed as Record<string, PatientDirectoryEntry>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function splitExternalFaceId(raw: string | null | undefined): {
+  readonly baseId: string;
+  readonly embeddedName?: string;
+} {
+  const withoutPose = String(raw ?? '').split('__pose')[0].trim();
+  const idx = withoutPose.indexOf('__name__');
+  if (idx === -1) {
+    return { baseId: withoutPose };
+  }
+  const baseId = withoutPose.slice(0, idx).trim();
+  const slug = withoutPose.slice(idx + '__name__'.length).replace(/_/g, ' ').trim();
+  return { baseId, embeddedName: slug || undefined };
+}
+
+export function saveEnrolledProfileCache(entry: PatientDirectoryEntry): void {
+  if (typeof window === 'undefined' || !entry.fullName.trim()) return;
+  try {
+    const current = readEnrolledProfileCache();
+    const keys = [entry.personId, entry.noRm]
+      .map((k) => splitExternalFaceId(k).baseId.toUpperCase())
+      .filter(Boolean);
+    for (const key of keys) {
+      current[key] = entry;
+    }
+    window.localStorage.setItem(
+      ENROLLED_CACHE_STORAGE_KEY,
+      JSON.stringify(current),
+    );
+  } catch {
+    /* abaikan jika localStorage dibatasi */
+  }
+}
+
+export function isPlaceholderPatientName(
+  name: string | null | undefined,
+  ...ids: ReadonlyArray<string | null | undefined>
+): boolean {
+  const cleaned = String(name ?? '').trim();
+  if (!cleaned || cleaned === '-') return true;
+  if (cleaned.includes('__name__')) return true;
+  const upper = cleaned.toUpperCase();
+  for (const id of ids) {
+    const cleanId = splitExternalFaceId(id).baseId.toUpperCase();
+    if (cleanId && upper === cleanId) return true;
+  }
+  return /^(RM|MHS)-\d{4}-/i.test(cleaned);
+}
+
+export function resolveKnownPatientProfile(
+  ...identifiers: ReadonlyArray<string | null | undefined>
+): PatientDirectoryEntry | undefined {
+  const runtimeCache = readEnrolledProfileCache();
+  for (const raw of identifiers) {
+    const { baseId } = splitExternalFaceId(raw);
+    const key = baseId.toUpperCase();
+    if (!key || key === '-') continue;
+    if (runtimeCache[key]) return runtimeCache[key];
+    if (STATIC_PATIENT_DIRECTORY[key]) return STATIC_PATIENT_DIRECTORY[key];
+  }
+  return undefined;
+}
+
+function normalizePoliQueueSnapshot(
+  snap: PoliQueueSnapshot,
+): PoliQueueSnapshot {
+  const currentProfile = isPlaceholderPatientName(
+    snap.currentPatientName,
+    snap.currentPatientNoRm,
+  )
+    ? resolveKnownPatientProfile(snap.currentPatientName, snap.currentPatientNoRm)
+    : undefined;
+  const nextProfile = isPlaceholderPatientName(snap.nextPatientName)
+    ? resolveKnownPatientProfile(snap.nextPatientName)
+    : undefined;
+
+  if (!currentProfile && !nextProfile) {
+    return snap;
+  }
+
+  return {
+    ...snap,
+    currentPatientName: currentProfile?.fullName ?? snap.currentPatientName,
+    currentPatientNoRm: currentProfile?.noRm ?? snap.currentPatientNoRm,
+    nextPatientName: nextProfile?.fullName ?? snap.nextPatientName,
+  };
+}
+
+function normalizeQueueStateResponse<T extends QueueStateResponse>(data: T): T {
+  return {
+    ...data,
+    queue: data.queue ? normalizePoliQueueSnapshot(data.queue) : data.queue,
+    queues: data.queues.map(normalizePoliQueueSnapshot),
+  };
+}
+
 export function getConfiguredApiBaseUrl(): string {
   const rawBase = String(import.meta.env.VITE_API_URL ?? '').trim();
   return rawBase || '(VITE_API_URL belum diatur di .env.local)';
@@ -455,7 +582,7 @@ export async function fetchQueueState(): Promise<QueueApiResult<QueueStateRespon
   );
   if (!result.ok) return result;
   return isQueueStateResponse(result.data)
-    ? { ok: true, data: result.data }
+    ? { ok: true, data: normalizeQueueStateResponse(result.data) }
     : { ok: false, error: 'Format respons antrean tidak valid.' };
 }
 
@@ -477,7 +604,9 @@ export async function sendQueueAction(
   if (!isQueueStateResponse(result.data)) {
     return { ok: false, error: 'Format respons aksi antrean tidak valid.' };
   }
-  const data = result.data as Partial<QueueActionResponse> & QueueStateResponse;
+  const data = normalizeQueueStateResponse(
+    result.data as Partial<QueueActionResponse> & QueueStateResponse,
+  );
   return {
     ok: true,
     data: {

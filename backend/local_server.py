@@ -668,7 +668,7 @@ def _configure_local_handler() -> None:
         out_path = ENROLLED_DIR / f"{ExternalImageId}.jpg"
         out_path.write_bytes(image_bytes)
         _get_cached_enrolled_vectors(out_path)
-        base_id = ExternalImageId.split("__pose")[0]
+        base_id = ExternalImageId.split("__pose")[0].split("__name__")[0]
         LAST_CUSTOM_ENROLLED_ID = base_id
         return {
             "FaceRecords": [
@@ -705,7 +705,7 @@ def _configure_local_handler() -> None:
         best_score = 0.0
 
         for fpath in enrolled_files:
-            base_person_id = fpath.stem.split("__pose")[0]
+            base_person_id = fpath.stem.split("__pose")[0].split("__name__")[0]
             enrolled_vecs = _get_cached_enrolled_vectors(fpath)
             if enrolled_vecs is None:
                 continue
@@ -733,7 +733,7 @@ def _configure_local_handler() -> None:
         serializable_item = {
             k: float(v) if hasattr(v, "as_tuple") else v for k, v in Item.items()
         }
-        if serializable_item.get("Status") == "QUEUE_STATE":
+        if serializable_item.get("Status") in ("QUEUE_STATE", "PATIENT_PROFILE"):
             return
         records: list[dict[str, Any]] = []
         if ATTENDANCE_LOG_PATH.exists():

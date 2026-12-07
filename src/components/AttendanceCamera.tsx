@@ -472,15 +472,18 @@ function BiometricQueueResultCard({
           <p className="text-neutral-400">Lokasi Ruang</p>
           <p className="mt-0.5 font-medium text-neutral-900">{ticket.room}</p>
         </div>
-        <div>
+        <div className="min-w-0">
           <p className="text-neutral-400">Metode Verifikasi</p>
-          <p className="mt-0.5 font-mono text-[11px] font-medium text-neutral-800">
+          <p
+            className="mt-0.5 truncate font-mono text-[11px] font-medium text-neutral-800"
+            title={isManualBypass ? 'MANUAL_RM_BYPASS' : 'FACENET_COSINE_SIMILARITY'}
+          >
             {isManualBypass ? 'MANUAL_RM_BYPASS' : 'FACENET_COSINE_SIMILARITY'}
           </p>
         </div>
-        <div>
+        <div className="min-w-0">
           <p className="text-neutral-400">Latensi Eksekusi</p>
-          <p className="mt-0.5 font-mono text-[11px] font-medium text-neutral-800">
+          <p className="mt-0.5 truncate font-mono text-[11px] font-medium text-neutral-800">
             {patient.totalLatencyMs !== undefined
               ? `${patient.totalLatencyMs.toFixed(1)} ms (${patient.coldStart ? 'COLD START' : 'WARM START'})`
               : 'Tercatat di Log'}

@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { resolveApiEndpoint } from '../lib/hospital';
+import {
+  isPlaceholderPatientName,
+  resolveApiEndpoint,
+  resolveKnownPatientProfile,
+  saveEnrolledProfileCache,
+  splitExternalFaceId,
+} from '../lib/hospital';
 
 export interface QueueTicket {
   readonly ticketId: string;
@@ -161,23 +167,81 @@ const parseVerifyResponse = (body: unknown): VerifyResponse => {
   const message =
     typeof record.message === 'string' ? record.message : undefined;
 
-  const personId =
+  const rawPersonIdValue =
     typeof record.personId === 'string' ? record.personId : undefined;
-  const fullName =
-    typeof record.fullName === 'string' ? record.fullName : personId;
-  const noRm =
+  const parsedExternal = splitExternalFaceId(rawPersonIdValue);
+  const rawPersonId = parsedExternal.baseId || rawPersonIdValue;
+  const rawFullName =
+    typeof record.fullName === 'string' ? record.fullName : undefined;
+  const rawNoRmRaw =
     typeof record.noRm === 'string'
       ? record.noRm
       : typeof record.nim === 'string'
         ? record.nim
-        : (personId ?? '-');
-  const gender = typeof record.gender === 'string' ? record.gender : '-';
-  const nik = typeof record.nik === 'string' ? record.nik : '-';
-  const age = typeof record.age === 'number' ? record.age : 30;
+        : undefined;
+  const rawNoRm = rawNoRmRaw
+    ? splitExternalFaceId(rawNoRmRaw).baseId || rawNoRmRaw
+    : undefined;
+
+  const knownProfile = resolveKnownPatientProfile(rawPersonId, rawNoRm);
+  const personId = knownProfile?.personId ?? rawPersonId;
+  const noRm =
+    rawNoRm && (!rawPersonId || rawNoRm.toUpperCase() !== rawPersonId.toUpperCase())
+      ? rawNoRm
+      : (knownProfile?.noRm ?? rawNoRm ?? personId ?? '-');
+  const fullName = !isPlaceholderPatientName(rawFullName, rawPersonId, rawNoRm, noRm)
+    ? rawFullName
+    : (knownProfile?.fullName ??
+      parsedExternal.embeddedName ??
+      splitExternalFaceId(rawFullName).embeddedName ??
+      rawFullName ??
+      personId);
+
+  const gender =
+    typeof record.gender === 'string' && record.gender !== '-'
+      ? (knownProfile && isPlaceholderPatientName(rawFullName, rawPersonId, rawNoRm)
+          ? knownProfile.gender
+          : record.gender)
+      : (knownProfile?.gender ?? '-');
+  const nik =
+    typeof record.nik === 'string' &&
+    record.nik !== '-' &&
+    record.nik !== '3273010000000001'
+      ? record.nik
+      : (knownProfile?.nik ?? (typeof record.nik === 'string' ? record.nik : '-'));
+  const age =
+    knownProfile && isPlaceholderPatientName(rawFullName, rawPersonId, rawNoRm)
+      ? knownProfile.age
+      : typeof record.age === 'number'
+        ? record.age
+        : (knownProfile?.age ?? 30);
   const poliklinik =
-    typeof record.poliklinik === 'string' ? record.poliklinik : 'Poli Umum';
-  const dokter = typeof record.dokter === 'string' ? record.dokter : '-';
-  const queueTicket = parseQueueTicket(record.queueTicket);
+    typeof record.poliklinik === 'string'
+      ? record.poliklinik
+      : (knownProfile?.poliklinik ?? 'Poli Umum');
+  const dokter =
+    typeof record.dokter === 'string'
+      ? record.dokter
+      : (knownProfile?.dokter ?? '-');
+  const rawQueueTicket = parseQueueTicket(record.queueTicket);
+  const queueTicket =
+    rawQueueTicket && fullName
+      ? {
+          ...rawQueueTicket,
+          fullName: isPlaceholderPatientName(
+            rawQueueTicket.fullName,
+            rawPersonId,
+            rawNoRm,
+            noRm,
+          )
+            ? fullName
+            : rawQueueTicket.fullName,
+          noRm:
+            rawQueueTicket.noRm === rawPersonId && noRm
+              ? noRm
+              : rawQueueTicket.noRm,
+        }
+      : rawQueueTicket;
   const alreadyQueued =
     record.alreadyQueued === true || queueTicket?.isExistingTicket === true;
   const similarity =
@@ -418,16 +482,72 @@ export function useAttendanceVerification(): UseAttendanceVerificationResult {
         const payload = parseVerifyResponse(body);
 
         if (response.ok && payload.success) {
-          if (payload.person) {
-            setLiveIdentity(payload.person);
+          const enrolledPerson = payload.person
+            ? {
+                ...payload.person,
+                fullName: input.fullName.trim() || payload.person.fullName,
+              }
+            : undefined;
+          if (enrolledPerson) {
+            saveEnrolledProfileCache({
+              personId: enrolledPerson.personId,
+              noRm: enrolledPerson.noRm,
+              nik: enrolledPerson.nik,
+              fullName: enrolledPerson.fullName,
+              gender: enrolledPerson.gender,
+              age: enrolledPerson.age,
+              poliklinik: enrolledPerson.poliklinik,
+              dokter: enrolledPerson.dokter,
+            });
+            setLiveIdentity(enrolledPerson);
           }
           return {
             success: true,
             message:
               payload.message ??
               `Registrasi vektor biometrik ${input.fullName} berhasil.`,
-            person: payload.person,
+            person: enrolledPerson,
           };
+        }
+
+        // Jika server AWS lama menolak karena wajah sudah terdaftar tanpa profil nama
+        // (contoh: "Vektor biometrik wajah sudah terdaftar atas nama RM-2026-XXXX (RM-2026-XXXX)"),
+        // tautkan nama lengkap yang baru diinput ke kode RM tersebut di cache profil.
+        const msgText = payload.message ?? '';
+        const dupMatch = msgText.match(
+          /sudah terdaftar atas nama\s+([^\s(]+)\s*\(([^)]+)\)/i,
+        );
+        if (dupMatch) {
+          const existingName = dupMatch[1].trim();
+          const existingRm = splitExternalFaceId(dupMatch[2].trim()).baseId;
+          if (
+            existingRm &&
+            isPlaceholderPatientName(existingName, existingRm) &&
+            input.fullName.trim()
+          ) {
+            const recoveredProfile = {
+              personId: existingRm,
+              noRm: existingRm,
+              nik: input.nik?.trim() || '3273010000000000',
+              fullName: input.fullName.trim(),
+              gender: input.gender || 'Laki-laki',
+              age: input.age ?? 25,
+              poliklinik: input.poliklinik || 'Poli Umum',
+              dokter: 'dr. Sinta Maharani',
+            };
+            saveEnrolledProfileCache(recoveredProfile);
+            const recoveredPerson: RecognizedPerson = {
+              ...recoveredProfile,
+              nim: existingRm,
+              similarity: 100,
+            };
+            setLiveIdentity(recoveredPerson);
+            return {
+              success: true,
+              message: `Profil nama ${recoveredProfile.fullName} berhasil ditautkan ke vektor biometrik ${existingRm}. Silakan gunakan Pindai Wajah.`,
+              person: recoveredPerson,
+            };
+          }
         }
 
         return {
